@@ -171,24 +171,84 @@ export default function GradesTab() {
     loadGrades();
   }, [loadGrades]);
 
+  const scoreFields = useMemo(() => GRADE_FIELDS.filter((f) => f.key !== "diem_tb"), []);
+
+  // So sánh điểm của 1 học sinh giữa 2 bản ghi để kiểm tra xem có thay đổi thật sự không
+  const areStudentScoresEqual = useCallback((rowA, rowB) => {
+    if (!rowA && !rowB) return true;
+    if (!rowA || !rowB) return false;
+    return scoreFields.every((f) => {
+      const valA = rowA[f.key];
+      const valB = rowB[f.key];
+      const emptyA = valA === null || valA === undefined || valA === "";
+      const emptyB = valB === null || valB === undefined || valB === "";
+      if (emptyA && emptyB) return true;
+      if (emptyA !== emptyB) return false;
+      const numA = Number(String(valA).replace(/,/g, "."));
+      const numB = Number(String(valB).replace(/,/g, "."));
+      return numA === numB;
+    });
+  }, [scoreFields]);
+
+  // Regex kiểm tra điểm hợp lệ từ 0 đến 10 với tối đa 2 chữ số thập phân (cho phép trạng thái đang gõ dở dang kết thúc bằng ".")
+  const SCORE_INPUT_REGEX = /^(?:10(?:\.0{0,2})?|[0-9](?:\.[0-9]{0,2})?)$/;
+
   // Xử lý khi sửa điểm thành phần -> ĐTB luôn tự động tính 100% thời gian thực
   const handleScoreChange = useCallback((username, field, raw) => {
     if (isLocked) return;
     
-    if (raw !== "" && (Number(raw) > 10 || Number(raw) < 0 || isNaN(Number(raw)))) {
+    // 1. Chuẩn hóa: thay thế dấu phẩy ',' thành dấu chấm '.' và loại bỏ khoảng trắng thừa
+    let str = String(raw ?? "").trim().replace(/,/g, ".");
+
+    // Nếu người dùng nhập dấu chấm hoặc phẩy đầu tiên, vd ".5" -> tự động chuyển thành "0."
+    if (str === ".") {
+      str = "0.";
+    }
+
+    // 2. Nếu chuỗi rỗng: người dùng xóa điểm trong ô
+    if (str === "") {
+      setRows((prev) => {
+        const g = { ...prev[username], [field]: null };
+        g.diem_tb = computeDiemTB(g);
+        return { ...prev, [username]: g };
+      });
+      return;
+    }
+
+    // 3. Kiểm tra tính hợp lệ qua regex (từ 0 đến 10, tối đa 2 chữ số thập phân)
+    if (!SCORE_INPUT_REGEX.test(str)) {
       setShakeField(`${username}-${field}`);
       setTimeout(() => setShakeField(null), 400);
       return; 
     }
 
-    const value = raw === "" ? null : Number(raw);
-    
+    // 4. Lưu chuỗi str đang gõ vào state để ô input không bị nuốt dấu chấm hoặc số 0 sau dấu chấm
     setRows((prev) => {
-      const g = { ...prev[username], [field]: value };
-      g.diem_tb = computeDiemTB(g); // Tự động tính toán ĐTB
+      const g = { ...prev[username], [field]: str };
+      g.diem_tb = computeDiemTB(g); // Tự động tính toán ĐTB theo thời gian thực
       return { ...prev, [username]: g };
     });
   }, [isLocked]);
+
+  // Xử lý khi rời khỏi ô input: chuẩn hóa cắt dấu "." thừa nếu người dùng dừng ở "5."
+  const handleScoreBlur = useCallback((username, field) => {
+    setRows((prev) => {
+      const currentVal = prev[username]?.[field];
+      if (typeof currentVal === "string") {
+        let cleaned = currentVal.trim();
+        if (cleaned.endsWith(".")) {
+          cleaned = cleaned.slice(0, -1);
+        }
+        const numVal = cleaned === "" ? null : Number(cleaned);
+        if (numVal !== currentVal) {
+          const g = { ...prev[username], [field]: numVal };
+          g.diem_tb = computeDiemTB(g);
+          return { ...prev, [username]: g };
+        }
+      }
+      return prev;
+    });
+  }, []);
 
   // Tính lại / đồng bộ ĐTB toàn lớp
   const handleRecalculateAllTB = () => {
@@ -217,8 +277,8 @@ export default function GradesTab() {
   };
 
   const changedCount = useMemo(
-    () => rosterStudents.filter((s) => JSON.stringify(rows[s.username]) !== JSON.stringify(initial[s.username])).length, 
-    [rosterStudents, rows, initial]
+    () => rosterStudents.filter((s) => !areStudentScoresEqual(rows[s.username], initial[s.username])).length, 
+    [rosterStudents, rows, initial, areStudentScoresEqual]
   );
 
   const canSave = !isLocked && changedCount > 0;
@@ -238,23 +298,53 @@ export default function GradesTab() {
     setSaving(true);
     try {
       const changedStudents = rosterStudents.filter(
-        (s) => JSON.stringify(rows[s.username]) !== JSON.stringify(initial[s.username])
+        (s) => !areStudentScoresEqual(rows[s.username], initial[s.username])
       );
-      const payload = changedStudents.map((s) => ({
-        username: s.username,
-        nam_hoc: namHoc,
-        hoc_ky: hocKyInt,
-        lop: lop,
-        ...rows[s.username],
-      }));
+
+      // Chuẩn hóa toàn bộ bảng điểm sang dạng số (number) sạch sẽ trước khi lưu
+      const cleanAllRows = {};
+      rosterStudents.forEach((s) => {
+        const row = rows[s.username] || {};
+        const cleanScores = {};
+        scoreFields.forEach((f) => {
+          const v = row[f.key];
+          if (v === null || v === undefined || v === "") {
+            cleanScores[f.key] = null;
+          } else {
+            let cleanStr = String(v).replace(/,/g, ".");
+            if (cleanStr.endsWith(".")) cleanStr = cleanStr.slice(0, -1);
+            const num = Number(cleanStr);
+            cleanScores[f.key] = isNaN(num) ? null : num;
+          }
+        });
+        cleanAllRows[s.username] = {
+          ...row,
+          ...cleanScores,
+          diem_tb: computeDiemTB(cleanScores),
+        };
+      });
+
+      const payload = changedStudents.map((s) => {
+        const studentRow = cleanAllRows[s.username] || {};
+        return {
+          username: s.username,
+          nam_hoc: namHoc,
+          hoc_ky: hocKyInt,
+          lop: lop,
+          ...studentRow,
+        };
+      });
+
       await saveClassGradesBatch(payload, {
-        allClassRows: rows,
+        allClassRows: cleanAllRows,
         rosterUsernames: rosterStudents.map((s) => s.username),
         namHoc,
         hocKy: hocKyInt,
         lop,
       });
-      setInitial(rows);
+
+      setRows(cleanAllRows);
+      setInitial(cleanAllRows);
       showToast(`Đã lưu bảng điểm thành công cho ${changedStudents.length} Giáo lý sinh!`, "success");
     } catch (err) {
       console.error("save grades error:", err);
@@ -274,8 +364,6 @@ export default function GradesTab() {
     setShowDiscardConfirm(false);
     showToast("Đã hủy bỏ tất cả thay đổi chưa lưu", "info");
   };
-
-  const scoreFields = useMemo(() => GRADE_FIELDS.filter((f) => f.key !== "diem_tb"), []);
 
   const totalCount = rosterStudents.length * scoreFields.length;
   const filledCount = useMemo(() => {
@@ -695,7 +783,7 @@ export default function GradesTab() {
             ) : (
               processedStudents.map((s, idx) => {
                 const g = rows[s.username] ?? {};
-                const isDirty = JSON.stringify(g) !== JSON.stringify(initial[s.username]);
+                const isDirty = !areStudentScoresEqual(g, initial[s.username]);
                 const theme = getScoreTheme(g.diem_tb);
 
                 return (
@@ -793,6 +881,7 @@ export default function GradesTab() {
                                 placeholder="-"
                                 value={g[f.key] ?? ""}
                                 onChange={(e) => handleScoreChange(s.username, f.key, e.target.value)}
+                                onBlur={() => handleScoreBlur(s.username, f.key)}
                                 disabled={isLocked}
                                 aria-label={`${FIELD_CONFIG[f.key]?.fullLabel || f.label} của ${s.tenThanh || ""} ${s.hoTen || s.username}`}
                                 className={`w-full text-center bg-transparent text-base font-bold font-mono placeholder:text-[#4a554b] dark:placeholder:text-[#b8c5b5] focus:outline-none ${
@@ -836,6 +925,7 @@ export default function GradesTab() {
                                 placeholder="-"
                                 value={g[f.key] ?? ""}
                                 onChange={(e) => handleScoreChange(s.username, f.key, e.target.value)}
+                                onBlur={() => handleScoreBlur(s.username, f.key)}
                                 disabled={isLocked}
                                 aria-label={`${FIELD_CONFIG[f.key]?.fullLabel || f.label} của ${s.tenThanh || ""} ${s.hoTen || s.username}`}
                                 className={`w-full text-center bg-transparent text-base font-bold font-mono placeholder:text-[#4a554b] dark:placeholder:text-[#b8c5b5] focus:outline-none ${
@@ -876,7 +966,7 @@ export default function GradesTab() {
               <tbody className="divide-y divide-[#dedfd4] dark:divide-[#354237]">
                 {processedStudents.map((s, rowIdx) => {
                   const g = rows[s.username] ?? {};
-                  const isDirty = JSON.stringify(g) !== JSON.stringify(initial[s.username]);
+                  const isDirty = !areStudentScoresEqual(g, initial[s.username]);
                   const theme = getScoreTheme(g.diem_tb);
 
                   return (
@@ -913,6 +1003,7 @@ export default function GradesTab() {
                             inputMode="decimal" 
                             value={g[f.key] ?? ""}
                             onChange={(e) => handleScoreChange(s.username, f.key, e.target.value)}
+                            onBlur={() => handleScoreBlur(s.username, f.key)}
                             onKeyDown={(e) => handleKeyDown(e, rowIdx, colIdx)}
                             disabled={isLocked}
                             aria-label={`${FIELD_CONFIG[f.key]?.fullLabel || f.label} của ${s.tenThanh || ""} ${s.hoTen || s.username}`}
